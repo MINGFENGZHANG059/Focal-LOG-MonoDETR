@@ -46,21 +46,32 @@ def pos2posemb3d(pos, num_pos_feats=128, temperature=10000):
 
 class PositionEmbeddingCamRay(nn.Module):
     """
-    This is a more standard version of the position embedding, very similar to the one
-    used by the Attention is all you need paper, generalized to work on images.
+    Camera-ray 3D positional encoding.
+
+    Supports external depth bin values from the depth predictor (including
+    adaptive bins from ASOD) for consistent depth discretization.
     """
-    def __init__(self, num_pos_feats=64, temperature=10000, normalize=False, scale=None):
+    def __init__(self, num_pos_feats=64, temperature=10000, normalize=False, scale=None,
+                 depth_bin_values=None, depth_num=None):
         super().__init__()
         self.position_range = [1e-3, -60, -8.0, 60.0, 60, 8.0]
         self.LID = True
-        self.depth_num = 81
         self.depth_start = 1e-3
         self.num_pos_feats = num_pos_feats
         self.normalize = normalize
         self.depth_dim_keep = 24
 
-        self.position_dim = 3 * self.depth_num      # D*3 3:(x, y, z)
-        self.depth_position_dim = 3 * self.depth_dim_keep  # K*3 3:(x, y, z)
+        self._external_bin_values = depth_bin_values
+        self._external_depth_num = depth_num
+
+        # depth_num will be set from bin values if available
+        if depth_num is not None:
+            self.depth_num = depth_num
+        else:
+            self.depth_num = 81  # default
+
+        self.position_dim = 3 * self.depth_num
+        self.depth_position_dim = 3 * self.depth_dim_keep
         self.embed_dims = 256
         self.position_encoder = nn.Sequential(
                 nn.Conv2d(self.position_dim, self.embed_dims, kernel_size=1, stride=1, padding=0),
@@ -73,63 +84,54 @@ class PositionEmbeddingCamRay(nn.Module):
                 nn.Conv2d(self.embed_dims, self.embed_dims, kernel_size=1, stride=1, padding=0),
             )
         self.position_sine = PositionEmbeddingSine(num_pos_feats, normalize=True)
-        
-    def forward(self, tensor_list: NestedTensor, calibs=None, depth_map=None):
-        """
-        Args:
-            img_feats: List[(B, C, H, W), ]
-            img_metas:
-            masks: (B, H, W)
-            depth_map: (B, H, W)
-            depth_map_mask: (B, H, W)
-        Returns:
-            coords_position_embeding: (B, embed_dims, H, W)
-            coords_mask: (B, H, W)
-        """
 
+    def _get_depth_coords(self, device):
+        """Get depth coordinates, using external bin values if available."""
+        if self._external_bin_values is not None:
+            if callable(self._external_bin_values):
+                bin_values = self._external_bin_values().to(device)
+            else:
+                bin_values = self._external_bin_values.to(device)
+            # 使用 bin 中心 (排除最后一个 depth_max 边界)
+            coords_d = bin_values[:-1]
+            if coords_d.shape[0] != self.depth_num:
+                self.depth_num = coords_d.shape[0]
+            return coords_d
+
+        # Fallback to LID bins
+        index = torch.arange(start=0, end=self.depth_num, step=1, device=device).float()
+        index_1 = index + 1
+        bin_size = (self.position_range[3] - self.depth_start) / (self.depth_num * (1 + self.depth_num))
+        coords_d = self.depth_start + bin_size * index * index_1
+        return coords_d
+
+    def forward(self, tensor_list: NestedTensor, calibs=None, depth_map=None):
         img_feats = tensor_list.tensors
         mask = tensor_list.mask
         assert mask is not None
-        #assert depth_map is not None
 
         B, C, H, W = img_feats.shape
-        coords_h = torch.arange(H, device=img_feats[0].device).float()     # (H, )
-        coords_w = torch.arange(W, device=img_feats[0].device).float()     # (W, )
+        coords_h = torch.arange(H, device=img_feats[0].device).float()
+        coords_w = torch.arange(W, device=img_feats[0].device).float()
 
-        if self.LID:
-            # (D, )
-            index = torch.arange(start=0, end=self.depth_num, step=1, device=img_feats[0].device).float()
-            index_1 = index + 1
-            bin_size = (self.position_range[3] - self.depth_start) / (self.depth_num * (1 + self.depth_num))
-            coords_d = self.depth_start + bin_size * index * index_1
-        else:
-            index = torch.arange(start=0, end=self.depth_num, step=1, device=img_feats[0].device).float()
-            bin_size = (self.position_range[3] - self.depth_start) / self.depth_num
-            coords_d = self.depth_start + bin_size * index
-        
+        coords_d = self._get_depth_coords(img_feats[0].device)
         D = coords_d.shape[0]
-
 
         # (3, W, H, D)  --> (W, H, D, 3)    3: (u, v, d)
         coords = torch.stack(torch.meshgrid([coords_w, coords_h, coords_d])).permute(1, 2, 3, 0)
-        #coords[..., :2] = coords[..., :2] * torch.maximum(coords[..., 2:3], torch.ones_like(coords[..., 2:3])*eps)      # (W, H, D, 4)    4: (du, dv, d, 1)
-        # if self.normalize:
-        #     eps = 1e-6
-        #     coords[..., :2] = coords[..., :2] * torch.maximum(coords[..., 2:3], torch.ones_like(coords[..., 2:3])*eps)      # (W, H, D, 3)    3: (du, dv, d)
-        
+
         # (1, W, H, D, 3) --> (B, W, H, D, 3)
         coords = coords.view(1, W, H, D, 3).repeat(B, 1, 1, 1, 1)
 
         # (B, W, H, D, 3) --> (B, D, 3, H, W) --> (B, D*3, H, W)
         coords3d = coords.permute(0, 3, 4, 2, 1).contiguous().view(B, -1, H, W)
-        # 3D position embedding(PE)
-        coords_position_embeding = self.position_encoder(coords3d)      # (B, embed_dims, H, W)
+        # 3D position embedding
+        coords_position_embeding = self.position_encoder(coords3d)
 
         if depth_map is not None:
             depth_map = F.interpolate(depth_map, size=img_feats.shape[2:], mode='bilinear', align_corners=True)
             depth_score = F.softmax(depth_map, dim=1)
             _, keep_indices = torch.topk(depth_score, k=self.depth_dim_keep, dim=1)
-            # (B, W, H, K)
             keep_indices = keep_indices.permute(0, 3, 2, 1)
             keep_indices = keep_indices[..., None].repeat(1, 1, 1, 1, 3)
             coords = torch.gather(coords, dim=3, index=keep_indices)
@@ -137,23 +139,20 @@ class PositionEmbeddingCamRay(nn.Module):
 
             if calibs is not None:
                 img2lidar = np.linalg.inv(calibs[:,:,:3].cpu())
-                img2lidar = coords.new_tensor(img2lidar) # (B, 3, 3)
-                # (B, W, H, D, 3, 3)
+                img2lidar = coords.new_tensor(img2lidar)
                 img2lidar = img2lidar.view(B, 1, 1, 1, 3, 3).repeat(1, W, H, D, 1, 1)
                 coords = coords.view(B, W, H, D, 3, 1)
                 coords3d = torch.matmul(img2lidar, coords).squeeze(-1)
-                
+
                 rays = F.normalize(coords3d[..., :3], dim=-1)
                 rays = rays.permute(0, 3, 4, 2, 1).contiguous().view(B, -1, H, W)
-                rays_position_embeding = self.depth_position_encoder(rays)      # (B, embed_dims, H, W)
+                rays_position_embeding = self.depth_position_encoder(rays)
 
                 return rays_position_embeding + self.position_sine(tensor_list)
-            
+
             coords = F.normalize(coords, dim=-1)
-            # (B, W, H, D, 3) --> (B, D, 3, H, W) --> (B, D*3, H, W)
             coords3d = coords.permute(0, 3, 4, 2, 1).contiguous().view(B, -1, H, W)
-            # 3D position embedding(PE)
-            coords_position_embeding = self.depth_position_encoder(coords3d)      # (B, embed_dims, H, W)
+            coords_position_embeding = self.depth_position_encoder(coords3d)
 
         return coords_position_embeding + self.position_sine(tensor_list)
 

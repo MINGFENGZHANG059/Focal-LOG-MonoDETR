@@ -52,12 +52,22 @@ model:
   depth_min: 1e-3
   depth_max: 60.0
 
-  # OD module
+  # ASOD: Adaptive Soft Occupancy Depth
+  # use_asod=True  → 自适应 bins + 软标签 + FG/BG分离 + 不确定性
+  # use_asod=False → 旧 OD 三态硬标签模块
+  use_asod: True
   use_od: True
   od_refine_weight: 0.3
+
+  # OD (兼容旧模式)
   od_loss_coef: 1.0
   od_ignore_unknown: True
   od_loss_weights: [1.0, 4.0, 0.25]
+
+  # ASOD loss coefficients
+  fg_occ_loss_coef: 1.0
+  bg_occ_loss_coef: 0.5
+  occ_unc_loss_coef: 0.1
 
   # Transformer
   with_box_refine: True

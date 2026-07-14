@@ -20,17 +20,17 @@ class DDNLoss(nn.Module):
                  gamma=2.0,
                  fg_weight=13,
                  bg_weight=1,
-                 downsample_factor=1):
+                 downsample_factor=1,
+                 depth_bin_values=None):
         """
         Initializes DDNLoss module
         Args:
-            weight [float]: Loss function weight
             alpha [float]: Alpha value for Focal Loss
             gamma [float]: Gamma value for Focal Loss
-            disc_cfg [dict]: Depth discretiziation configuration
             fg_weight [float]: Foreground loss weight
             bg_weight [float]: Background loss weight
             downsample_factor [int]: Depth map downsample factor
+            depth_bin_values: callable or tensor for depth bin centers [D+1]
         """
         super().__init__()
         self.device = torch.cuda.current_device()
@@ -39,12 +39,14 @@ class DDNLoss(nn.Module):
             fg_weight=fg_weight,
             bg_weight=bg_weight)
 
-        # Set loss function
         self.alpha = alpha
         self.gamma = gamma
-        
+
         self.sigma = 1.0
-        
+
+        # 外部传入的自适应 bin 值 (callable 或 tensor)
+        self._external_bin_values = depth_bin_values
+
         self.loss_func = FocalLoss(alpha=self.alpha, gamma=self.gamma, reduction="none")
 
     def build_target_depth_from_3dcenter(self, depth_logits, gt_boxes2d, gt_center_depth, num_gt_per_img):
@@ -77,40 +79,33 @@ class DDNLoss(nn.Module):
         kernel = kernel / kernel.sum()
         return kernel
     
-    def build_weighted_depth_from_logits(self, depth_logits):
-        depth_num_bins = 80
-        depth_min = 1e-3
-        depth_max = 60.0
-        bin_size = 2 * (depth_max - depth_min) / (depth_num_bins * (1 + depth_num_bins))
-        bin_indice = torch.linspace(0, depth_num_bins - 1, depth_num_bins)
-        bin_value = (bin_indice + 0.5).pow(2) * bin_size / 2 - bin_size / 8 + depth_min
-        bin_value = torch.cat([bin_value, torch.tensor([depth_max])], dim=0)
-        self.depth_bin_values = nn.Parameter(bin_value, requires_grad=False).to(depth_logits.device)
-        
-        '''
-        # Create Gaussian kernel
-        kernel_size = int(2 * self.sigma + 1)  # Ensure the kernel size is odd
-        gaussian_kernel = self.gaussian_kernel(kernel_size, self.sigma).to(depth_logits.device)
-        
-        # Expand the kernel to apply it across depth_num_bins dimension
-        gaussian_kernel = gaussian_kernel.view(1, 1, -1, 1, 1)  # Shape: (1, 1, kernel_size, 1, 1)
+    def _get_bin_values(self, device):
+        """获取深度 bin 值，支持自适应 bins。"""
+        if self._external_bin_values is not None:
+            if callable(self._external_bin_values):
+                return self._external_bin_values().to(device)
+            else:
+                return self._external_bin_values.to(device)
+        else:
+            # Fallback: 使用硬编码的 LID bins
+            depth_num_bins = 80
+            depth_min = 1e-3
+            depth_max = 60.0
+            bin_size = 2 * (depth_max - depth_min) / (depth_num_bins * (1 + depth_num_bins))
+            bin_indice = torch.linspace(0, depth_num_bins - 1, depth_num_bins)
+            bin_value = (bin_indice + 0.5).pow(2) * bin_size / 2 - bin_size / 8 + depth_min
+            bin_value = torch.cat([bin_value, torch.tensor([depth_max])], dim=0)
+            return bin_value.to(device)
 
-        # Pad the depth_logits tensor to apply the convolution
-        padding = (kernel_size // 2, kernel_size // 2)
-        padded_logits = F.pad(depth_logits.unsqueeze(2), (0, 0, 0, 0, padding[0], padding[1]), mode='reflect')
-        
-        # Apply the Gaussian filter along the depth_num_bins dimension
-        smoothed_logits = F.conv3d(padded_logits, gaussian_kernel, groups=depth_logits.size(0)).squeeze(2)
-        '''
-        
+    def build_weighted_depth_from_logits(self, depth_logits):
+        bin_value = self._get_bin_values(depth_logits.device)
+
         # Calculate the median value along the depth_num_bins dimension
         median_values = torch.median(depth_logits, dim=1, keepdim=True).values
-        # Apply the threshold: set values below the median to zero
         thresholded_logits = torch.where(depth_logits >= median_values, depth_logits, torch.tensor(0.0).to(depth_logits.device))
-        
-        
+
         depth_probs = F.softmax(thresholded_logits, dim=1)
-        weighted_depth = (depth_probs * self.depth_bin_values.reshape(1, -1, 1, 1)).sum(dim=1)
+        weighted_depth = (depth_probs * bin_value.reshape(1, -1, 1, 1)).sum(dim=1)
 
         return weighted_depth
     

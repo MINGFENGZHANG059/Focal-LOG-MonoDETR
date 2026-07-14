@@ -16,6 +16,7 @@ from .det3d_transformer import build_det3d_transformer
 
 from .region_seg_head import RegionSegHead
 from .depth_predictor import DepthPredictor
+from .depth_predictor.depth_predictor import ASODModule
 from .depth_predictor.ddn_loss import DDNLoss
 from lib.losses.focal_loss import sigmoid_focal_loss
 from .position_encoding import PositionEmbeddingCamRay
@@ -201,6 +202,7 @@ class MonoDGP(nn.Module):
                 )])
         
         self.backbone = backbone
+        self.position_embed = backbone[1]  # PositionEmbeddingCamRay from Joiner
         self.aux_loss = aux_loss
         self.with_box_refine = with_box_refine
         self.num_classes = num_classes
@@ -275,14 +277,22 @@ class MonoDGP(nn.Module):
 
         srcs = fpn_enhanced_srcs
         #########################################
-        # od 模块
+        # od / asod 模块
         depth_outputs = self.depth_predictor(
             srcs,
             masks[1],
             seg_embed[1] + pos[1]
         )
         pred_od_logits = None
-        if isinstance(depth_outputs, (tuple, list)) and len(depth_outputs) == 4:
+        fg_occ_logits, bg_occ_logits, depth_var = None, None, None
+
+        if len(depth_outputs) == 6:
+            # ASOD mode: depth_logits, depth_embed, weighted_depth,
+            #             fg_occ_logits, bg_occ_logits, depth_var
+            pred_depth_map_logits, depth_pos_embed, weighted_depth, \
+                fg_occ_logits, bg_occ_logits, depth_var = depth_outputs
+        elif len(depth_outputs) == 4:
+            # 旧 OD mode: depth_logits, depth_embed, weighted_depth, pred_od_logits
             pred_depth_map_logits, depth_pos_embed, weighted_depth, pred_od_logits = depth_outputs
         else:
             pred_depth_map_logits, depth_pos_embed, weighted_depth = depth_outputs
@@ -434,6 +444,14 @@ class MonoDGP(nn.Module):
 
         if pred_od_logits is not None:
             out['pred_od_logits'] = pred_od_logits
+
+        # ASOD outputs
+        if fg_occ_logits is not None:
+            out['fg_occ_logits'] = fg_occ_logits
+        if bg_occ_logits is not None:
+            out['bg_occ_logits'] = bg_occ_logits
+        if depth_var is not None:
+            out['depth_var'] = depth_var
 
         out['inter_outputs'] = self._set_inter_loss(inter_class, inter_coord)
 
@@ -664,15 +682,10 @@ class SetCriterion(nn.Module):
     #########################
     def loss_od(self, outputs, targets, indices, num_boxes):
         """
-        OD 三态占用监督损失。
-
-        target['od_prior'] 形状：
-            [D, H, W]
+        OD 三态占用监督损失 (兼容旧模式)。
 
         标签定义：
-            0: free
-            1: occupied
-            2: unknown
+            0: free, 1: occupied, 2: unknown
         """
         if 'pred_od_logits' not in outputs:
             return {}
@@ -691,6 +704,62 @@ class SetCriterion(nn.Module):
         )
 
         return {'loss_od': loss_od}
+
+    def loss_asod(self, outputs, targets, indices, num_boxes):
+        """
+        ASOD 软占用监督损失。
+
+        使用 FG/BG 分离的软标签：
+            - occ_soft: [B, D, H, W] 高斯软占用标签
+            - fg_mask:  [B, D, H, W] 前景区域 (物体 2D box 内)
+            - valid_mask: [B, D, H, W] 有效 LiDAR 掩码
+        """
+        if 'fg_occ_logits' not in outputs:
+            return {}
+        if any(['occ_soft' not in t for t in targets]):
+            # 回退到旧 OD loss
+            return self.loss_od(outputs, targets, indices, num_boxes)
+
+        fg_occ_logits = outputs['fg_occ_logits']
+        bg_occ_logits = outputs['bg_occ_logits']
+        depth_var = outputs.get('depth_var', None)
+
+        occ_soft = torch.stack(
+            [t['occ_soft'] for t in targets], dim=0
+        )
+        fg_mask = torch.stack(
+            [t['fg_mask'] for t in targets], dim=0
+        )
+        valid_mask = torch.stack(
+            [t['occ_valid_mask'] for t in targets], dim=0
+        )
+
+        # 处理尺寸不匹配
+        _, d, h, w = fg_occ_logits.shape
+        if tuple(occ_soft.shape[-3:]) != (d, h, w):
+            occ_soft = F.interpolate(
+                occ_soft.unsqueeze(1).float(),
+                size=(d, h, w), mode='trilinear', align_corners=False
+            ).squeeze(1)
+            fg_mask = F.interpolate(
+                fg_mask.unsqueeze(1).float(),
+                size=(d, h, w), mode='nearest'
+            ).squeeze(1).bool()
+            valid_mask = F.interpolate(
+                valid_mask.unsqueeze(1).float(),
+                size=(d, h, w), mode='nearest'
+            ).squeeze(1).bool()
+
+        loss_dict = ASODModule.compute_asod_loss(
+            fg_occ_logits=fg_occ_logits,
+            bg_occ_logits=bg_occ_logits,
+            depth_var=depth_var,
+            occ_soft_target=occ_soft,
+            fg_mask=fg_mask,
+            valid_mask=valid_mask,
+        )
+
+        return loss_dict
 
     #########################
     
@@ -720,6 +789,7 @@ class SetCriterion(nn.Module):
             'region': self.loss_region,
             'ged': self.loss_ged,
             'od': self.loss_od,
+            'asod': self.loss_asod,
         }
 
         assert loss in loss_map, f'do you really want to compute {loss} loss?'
@@ -759,7 +829,7 @@ class SetCriterion(nn.Module):
             for i, aux_outputs in enumerate(outputs['aux_outputs']):
                 indices = self.matcher(aux_outputs, targets, group_num=group_num)
                 for loss in self.losses:
-                    if loss == 'depth_map' or loss == 'region' or loss == 'od' or loss == 'ged':
+                    if loss == 'depth_map' or loss == 'region' or loss == 'od' or loss == 'ged' or loss == 'asod':
                         continue
                     kwargs = {}
                     if loss == 'labels':
@@ -814,7 +884,7 @@ def build(cfg):
     # matcher
     matcher = build_matcher(cfg)
 
-    # loss
+    # loss weights
     weight_dict = {'loss_ce': cfg['cls_loss_coef'], 'loss_bbox': cfg['bbox_loss_coef']}
     weight_dict['loss_giou'] = cfg['giou_loss_coef']
     weight_dict['loss_dim'] = cfg['dim_loss_coef']
@@ -825,7 +895,12 @@ def build(cfg):
     weight_dict['loss_region'] = cfg['region_loss_coef']
     weight_dict['loss_ged'] = cfg.get('ged_loss_coef', 1.0)
 
-    if cfg.get('use_od', True):
+    use_asod = cfg.get('use_asod', True)
+    if use_asod:
+        weight_dict['loss_fg_occ'] = cfg.get('fg_occ_loss_coef', 1.0)
+        weight_dict['loss_bg_occ'] = cfg.get('bg_occ_loss_coef', 0.5)
+        weight_dict['loss_occ_unc'] = cfg.get('occ_unc_loss_coef', 0.1)
+    elif cfg.get('use_od', True):
         weight_dict['loss_od'] = cfg.get('od_loss_coef', 1.0)
     
     if cfg['aux_loss']:
@@ -845,7 +920,9 @@ def build(cfg):
     inter_losses = ['labels', 'boxes', 'center']
     losses = ['labels', 'boxes', 'cardinality', 'depths', 'dims', 'angles', 'center', 'depth_map', 'region', 'ged']
 
-    if cfg.get('use_od', True):
+    if use_asod:
+        losses.append('asod')
+    elif cfg.get('use_od', True):
         losses.append('od')
 
     criterion = SetCriterion(
@@ -858,9 +935,18 @@ def build(cfg):
         group_num=cfg['group_num'],
         od_ignore_unknown=cfg.get('od_ignore_unknown', True),
         od_loss_weights=cfg.get('od_loss_weights', (1.0, 4.0, 0.25)),
-        )
+    )
+
+    # 传递自适应 bin 值给 DDNLoss 和 position encoding
+    if use_asod and hasattr(depth_predictor, 'depth_bins'):
+        criterion.ddn_loss._external_bin_values = depth_predictor.depth_bins
+        # 连接 position encoding 到自适应 bins
+        if hasattr(model, 'backbone') and hasattr(model.backbone, '__getitem__'):
+            pe = model.backbone[1]  # PositionEmbeddingCamRay
+            if hasattr(pe, '_external_bin_values'):
+                pe._external_bin_values = depth_predictor.depth_bins
 
     device = torch.device(cfg['device'])
     criterion.to(device)
-    
+
     return model, criterion
