@@ -95,6 +95,19 @@ model:
   region_loss_coef: 1
   ged_loss_coef: 0.5
 
+  # CRGD (Confidence-aware Relational Geometry Distillation)
+  # 替换原 GED 模块，新增关系蒸馏、查询蒸馏和置信度门控
+  # crgd_loss_coef 为总损失权重，默认兼容旧 ged_loss_coef
+  crgd_loss_coef: 0.5
+  # CRGD 子损失权重（模块内部加权）
+  crgd_feat_weight: 1.0          # 特征蒸馏权重
+  crgd_rel_weight: 0.5           # 关系蒸馏权重（token 相似度矩阵）
+  crgd_query_weight: 1.0         # 查询蒸馏总权重
+  crgd_query_cls_weight: 0.5     # 查询-类别蒸馏权重
+  crgd_query_center_weight: 1.0  # 查询-中心点蒸馏权重
+  crgd_query_size_weight: 0.5    # 查询-尺寸蒸馏权重
+  crgd_query_angle_weight: 0.5   # 查询-角度蒸馏权重
+
   # Matcher
   set_cost_class: 2
   set_cost_bbox: 5

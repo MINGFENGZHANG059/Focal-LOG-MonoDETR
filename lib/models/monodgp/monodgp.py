@@ -126,8 +126,9 @@ def _get_clones(module, N):
 class MonoDGP(nn.Module):
     """ This is the MonoDGP module that performs monocualr 3D object detection """
     def __init__(self, backbone, depth_predictor, det2d_transformer, det3d_transformer,
-                  num_classes, num_queries, num_feature_levels, 
-                  aux_loss=True, with_box_refine=False, init_box=False, group_num=11):
+                  num_classes, num_queries, num_feature_levels,
+                  aux_loss=True, with_box_refine=False, init_box=False, group_num=11,
+                  ged_module=None):
         """ Initializes the model.
         Parameters:
             backbone: torch module of the backbone to be used. See backbone.py
@@ -154,8 +155,15 @@ class MonoDGP(nn.Module):
         # 添加特征金字塔网络
         self.fpn = FeaturePyramidNetwork(hidden_dim, num_feature_levels)
         ####################
-        # GED 模块 — 几何一致编码器蒸馏
-        self.ged_module = GEDModule(hidden_dim)
+        # CRGD 模块 — 置信度感知关系几何蒸馏
+        if ged_module is not None:
+            self.ged_module = ged_module
+        else:
+            self.ged_module = GEDModule(
+                d_model=hidden_dim,
+                num_queries=num_queries,
+                num_classes=num_classes,
+            )
         ####################
 
         self.num_feature_levels = num_feature_levels
@@ -341,20 +349,7 @@ class MonoDGP(nn.Module):
         query_embeds = hs_2d[-1]
         hs, init_reference, inter_references = self.det3d_transformer(intermediate_output, query_embeds, depth_pos_embed)
 
-        ##############################
-        # GED 蒸馏 — 公式 (4.15)(4.16)
-        # 教师: LiDAR 深度图 → 教师几何特征
-        # 学生: 视觉特征 + OD 深度特征 → 学生几何特征
-        # 损失: MSE(学生投影, 教师投影)
-        ged_loss = torch.tensor(0.0, device=hs.device)
-        if self.training and 'lidar_depth' in targets[0]:
-            lidar_depth = torch.stack([t['lidar_depth'] for t in targets])
-            ged_loss = self.ged_module(
-                lidar_depth,
-                srcs[0],
-                depth_embed,
-            )
-        ##############################
+        # CRGD 蒸馏在预测头计算后执行（见下方）
 
         outputs_coords = []
         outputs_classes = []
@@ -421,6 +416,30 @@ class MonoDGP(nn.Module):
         outputs_3d_dim = torch.stack(outputs_3d_dims)
         outputs_depth = torch.stack(outputs_depths) 
         outputs_angle = torch.stack(outputs_angles)
+
+        ##############################
+        # CRGD 蒸馏 — 置信度感知关系几何蒸馏
+        # 教师: LiDAR 深度图 → LiDARGeometryEncoder → 教师特征 → 教师查询 → 教师预测
+        # 学生: 视觉特征 + OD 深度特征 → DepthEncoder → 学生特征 + 3D 查询/预测
+        # 损失: 特征蒸馏(L_feat) + 关系蒸馏(L_rel) + 查询蒸馏(L_query)
+        crgd_losses = {}
+        if self.training and 'lidar_depth' in targets[0]:
+            lidar_depth = torch.stack([t['lidar_depth'] for t in targets])
+            student_pred = {
+                'pred_logits': outputs_class[-1],
+                'pred_boxes': outputs_coord[-1],
+                'pred_3d_dim': outputs_3d_dim[-1],
+                'pred_angle': outputs_angle[-1],
+            }
+            crgd_losses = self.ged_module(
+                lidar_depth,
+                srcs[0],
+                depth_pos_embed,
+                hs[-1],
+                student_pred,
+                pred_od_logits,
+            )
+        ##############################
   
         out = dict()
         out['pred_logits'] = outputs_class[-1]
@@ -430,7 +449,13 @@ class MonoDGP(nn.Module):
         out['pred_angle'] = outputs_angle[-1]
         out['pred_depth_map_logits'] = pred_depth_map_logits
         out['pred_region_prob'] = region_probs
-        out['ged_loss'] = ged_loss
+        # CRGD 损失整合：总损失 + 各分量（用于日志）
+        crgd_total = torch.tensor(0.0, device=hs.device)
+        if crgd_losses:
+            crgd_total = sum(crgd_losses.values())
+            for k, v in crgd_losses.items():
+                out[f'crgd_{k}'] = v.detach() if isinstance(v, torch.Tensor) else v
+        out['ged_loss'] = crgd_total
 
         if pred_od_logits is not None:
             out['pred_od_logits'] = pred_od_logits
@@ -798,6 +823,21 @@ def build(cfg):
     # depth prediction module
     depth_predictor = DepthPredictor(cfg)
 
+    # CRGD 模块 — 从配置读取子损失权重
+    crgd_kwargs = dict(
+        d_model=cfg['hidden_dim'],
+        num_queries=cfg['num_queries'],
+        num_classes=cfg['num_classes'],
+        feat_weight=cfg.get('crgd_feat_weight', 1.0),
+        rel_weight=cfg.get('crgd_rel_weight', 0.5),
+        query_weight=cfg.get('crgd_query_weight', 1.0),
+        query_cls_weight=cfg.get('crgd_query_cls_weight', 0.5),
+        query_center_weight=cfg.get('crgd_query_center_weight', 1.0),
+        query_size_weight=cfg.get('crgd_query_size_weight', 0.5),
+        query_angle_weight=cfg.get('crgd_query_angle_weight', 0.5),
+    )
+    ged_module = GEDModule(**crgd_kwargs)
+
     model = MonoDGP(
         backbone = backbone,
         depth_predictor = depth_predictor,
@@ -809,7 +849,8 @@ def build(cfg):
         num_feature_levels=cfg['num_feature_levels'],
         with_box_refine=cfg['with_box_refine'],
         init_box=cfg['init_box'],
-        group_num=cfg['group_num'])
+        group_num=cfg['group_num'],
+        ged_module=ged_module)
 
     # matcher
     matcher = build_matcher(cfg)
@@ -823,7 +864,7 @@ def build(cfg):
     weight_dict['loss_center'] = cfg['3dcenter_loss_coef']
     weight_dict['loss_depth_map'] = cfg['depth_map_loss_coef']
     weight_dict['loss_region'] = cfg['region_loss_coef']
-    weight_dict['loss_ged'] = cfg.get('ged_loss_coef', 1.0)
+    weight_dict['loss_ged'] = cfg.get('crgd_loss_coef', cfg.get('ged_loss_coef', 1.0))
 
     if cfg.get('use_od', True):
         weight_dict['loss_od'] = cfg.get('od_loss_coef', 1.0)
